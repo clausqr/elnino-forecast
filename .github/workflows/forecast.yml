@@ -1,0 +1,122 @@
+name: forecast
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: forecast
+  cancel-in-progress: false
+
+jobs:
+  forecast:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Checkout model code (read-only deploy key)
+        uses: actions/checkout@v4
+        with:
+          repository: clausqr/elnino
+          ref: forecast-tide-gp
+          ssh-key: ${{ secrets.ELNINO_DEPLOY_KEY }}
+          path: elnino
+
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+        with:
+          path: pub
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: elnino/pyproject.toml
+
+      - name: Install
+        working-directory: elnino
+        run: pip install -e ".[gp]"
+
+      - name: Cache INA data
+        uses: actions/cache@v4
+        with:
+          path: elnino/data/cache
+          key: ina-cache-${{ github.run_id }}
+          restore-keys: ina-cache-
+
+      - name: Forecast
+        working-directory: elnino
+        run: python -W ignore scripts/tracer.py --horizon-hours 12 --skip-eval
+
+      - name: Build site and update history
+        id: build
+        env:
+          RUN_AT: ${{ github.event.repository.updated_at }}
+        run: |
+          set -euo pipefail
+          out=elnino/out/tracer
+          slug=forecast-s52-12h-tide-gp
+          mkdir -p site pub/history
+          cp "$out/$slug-latest.png" site/forecast.png
+          cp "$out/$slug-latest.csv" site/forecast.csv
+
+          # latest observation (UTC) from the timestamped file name
+          stamp=$(ls "$out"/$slug-2*.csv | sed -E 's/.*-([0-9]{8}T[0-9]{4})Z\.csv/\1/' | sort | tail -n1)
+          last_obs=$(date -u -d "${stamp:0:8} ${stamp:9:2}:${stamp:11:2}" '+%Y-%m-%d %H:%M UTC')
+          run_at=$(date -u '+%Y-%m-%dT%H:%MZ')
+
+          cat > site/index.html <<HTML
+          <!doctype html>
+          <html lang="en"><head><meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <title>INA series 52: 12 h forecast</title>
+          <style>body{font-family:system-ui,sans-serif;max-width:60rem;margin:2rem auto;padding:0 1rem}img{max-width:100%;height:auto}</style>
+          </head><body>
+          <h1>INA series 52: 12 h forecast</h1>
+          <p><img src="forecast.png" alt="12 h water level forecast, INA series 52"></p>
+          <p>Latest observation: ${last_obs}</p>
+          <p><a href="forecast.csv">forecast.csv</a> &middot; <a href="history/forecast-s52-12h.csv">history</a></p>
+          </body></html>
+          HTML
+          sed -i 's/^          //' site/index.html
+
+          # append one row per forecast step to history
+          hist=pub/history/forecast-s52-12h.csv
+          [ -f "$hist" ] || echo "run_utc,last_obs_utc,time_utc,mean,std,lo90,hi90" > "$hist"
+          prev=$(tail -n1 "$hist" | cut -d, -f2)
+          cur=$(date -u -d "${stamp:0:8} ${stamp:9:2}:${stamp:11:2}" '+%Y-%m-%dT%H:%MZ')
+          if [ "$prev" != "$cur" ]; then
+            tail -n +2 site/forecast.csv | awk -F, -v r="$run_at" -v o="$cur" 'BEGIN{OFS=","}{print r,o,$1,$2,$3,$4,$5}' >> "$hist"
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "cur=$cur" >> "$GITHUB_OUTPUT"
+          mkdir -p site/history && cp "$hist" site/history/
+
+      - name: Commit history
+        if: steps.build.outputs.changed == 'true'
+        working-directory: pub
+        run: |
+          git config user.name clausqr
+          git config user.email hola@claus.com.ar
+          git add history
+          git commit -m "data: forecast ${{ steps.build.outputs.cur }}"
+          git push
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - name: Deploy
+        id: deploy
+        uses: actions/deploy-pages@v4

@@ -25,7 +25,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: clausqr/elnino
-          ref: forecast-tide-gp
+          ref: main
           ssh-key: ${{ secrets.ELNINO_DEPLOY_KEY }}
           path: elnino
 

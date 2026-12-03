@@ -2,7 +2,7 @@ name: forecast
 
 on:
   schedule:
-    - cron: "17 * * * *"
+    - cron: "*/10 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -51,12 +51,30 @@ jobs:
           key: ina-cache-${{ github.run_id }}
           restore-keys: ina-cache-
 
-      - name: Forecast
+      - name: Cache last-observation marker
+        uses: actions/cache@v4
+        with:
+          path: elnino/out/tracer/last_obs_52_12h.txt
+          key: marker-${{ github.run_id }}
+          restore-keys: marker-
+
+      - name: Forecast (only if a newer observation arrived)
         working-directory: elnino
-        run: python -W ignore scripts/tracer.py --horizon-hours 12 --skip-eval
+        run: python -W ignore scripts/tracer.py --horizon-hours 12 --skip-eval --on-new-data
+
+      - name: Check for new forecast
+        id: fresh
+        run: |
+          if ls elnino/out/tracer/forecast-s52-12h-tide-gp-latest.png >/dev/null 2>&1; then
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=false" >> "$GITHUB_OUTPUT"
+            echo "no new observation; nothing to publish"
+          fi
 
       - name: Build site and update history
         id: build
+        if: steps.fresh.outputs.new == 'true'
         env:
           RUN_AT: ${{ github.event.repository.updated_at }}
         run: |
@@ -102,7 +120,7 @@ jobs:
           mkdir -p site/history && cp "$hist" site/history/
 
       - name: Commit history
-        if: steps.build.outputs.changed == 'true'
+        if: steps.fresh.outputs.new == 'true' && steps.build.outputs.changed == 'true'
         working-directory: pub
         run: |
           git config user.name clausqr
@@ -111,12 +129,19 @@ jobs:
           git commit -m "data: forecast ${{ steps.build.outputs.cur }}"
           git push
 
-      - uses: actions/configure-pages@v5
+      - if: steps.fresh.outputs.new == 'true'
+        uses: actions/configure-pages@v5
 
-      - uses: actions/upload-pages-artifact@v3
+      - if: steps.fresh.outputs.new == 'true'
+        uses: actions/upload-pages-artifact@v3
         with:
           path: site
 
       - name: Deploy
         id: deploy
+        if: steps.fresh.outputs.new == 'true'
         uses: actions/deploy-pages@v4
+
+      - name: Forget marker after failure so the next run retries
+        if: failure()
+        run: rm -f elnino/out/tracer/last_obs_52_12h.txt

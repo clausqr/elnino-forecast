@@ -72,38 +72,66 @@ jobs:
             echo "no new observation; nothing to publish"
           fi
 
+      - name: Long horizons (24 h, 3 d, 1 w, 1 month); failures do not stop the 12 h page
+        if: steps.fresh.outputs.new == 'true'
+        working-directory: elnino
+        run: |
+          for h in 24 72 168 720; do
+            if timeout 300 python -W ignore scripts/tracer.py --horizon-hours "$h" --skip-eval; then
+              echo "horizon ${h} h: ok"
+            else
+              echo "::warning::horizon ${h} h failed; keeping the previously published file if there is one"
+            fi
+          done
+
       - name: Build site and update history
         id: build
         if: steps.fresh.outputs.new == 'true'
         env:
           RUN_AT: ${{ github.event.repository.updated_at }}
+          PUBLIC_URL: https://clausqr.github.io/elnino-forecast/
         run: |
           set -euo pipefail
           out=elnino/out/tracer
           slug=forecast-s52-12h-tide-gp
           mkdir -p site pub/history
           cp "$out/$slug-latest.png" site/forecast.png
-          cp "$out/$slug-latest.csv" site/forecast.csv
+          cp "$out/$slug-latest.csv" site/forecast.csv   # raw 12 h CSV, also the input for history below
 
           # latest observation (UTC) from the timestamped file name
           stamp=$(ls "$out"/$slug-2*.csv | sed -E 's/.*-([0-9]{8}T[0-9]{4})Z\.csv/\1/' | sort | tail -n1)
-          last_obs=$(date -u -d "${stamp:0:8} ${stamp:9:2}:${stamp:11:2}" '+%Y-%m-%d %H:%M UTC')
           run_at=$(date -u '+%Y-%m-%dT%H:%MZ')
+          iso() { date -u -d "${1:0:8} ${1:9:2}:${1:11:2}" '+%Y-%m-%dT%H:%MZ'; }
 
-          cat > site/index.html <<HTML
-          <!doctype html>
-          <html lang="en"><head><meta charset="utf-8">
-          <meta name="viewport" content="width=device-width, initial-scale=1">
-          <title>INA series 52: 12 h forecast</title>
-          <style>body{font-family:system-ui,sans-serif;max-width:60rem;margin:2rem auto;padding:0 1rem}img{max-width:100%;height:auto}</style>
-          </head><body>
-          <h1>INA series 52: 12 h forecast</h1>
-          <p><img src="forecast.png" alt="12 h water level forecast, INA series 52"></p>
-          <p>Latest observation: ${last_obs}</p>
-          <p><a href="forecast.csv">forecast.csv</a> &middot; <a href="history/forecast-s52-12h.csv">history</a></p>
-          </body></html>
-          HTML
-          sed -i 's/^          //' site/index.html
+          # page and labels from the model repo (not site/sample)
+          cp elnino/site/index.html elnino/site/labels.json site/
+          sed -i "s#https://clausqr.github.io/elnino-forecast/#${PUBLIC_URL}#g" site/index.html
+
+          # 12 h and 24 h: prepend last_obs_utc (each from its own timestamped file)
+          { echo "# last_obs_utc: $(iso "$stamp")"; cat "$out/$slug-latest.csv"; } > site/forecast-12h.csv
+          if [ -f "$out/forecast-s52-24h-tide-gp-latest.csv" ]; then
+            s24=$(ls "$out"/forecast-s52-24h-tide-gp-2*.csv | sed -E 's/.*-([0-9]{8}T[0-9]{4})Z\.csv/\1/' | sort | tail -n1)
+            { echo "# last_obs_utc: $(iso "${s24:-$stamp}")"; cat "$out/forecast-s52-24h-tide-gp-latest.csv"; } > site/forecast-24h.csv
+          fi
+          # long horizons already carry the header
+          cp "$out/forecast-s52-72h-tide-gp-clim-latest.csv"  site/forecast-3d.csv  2>/dev/null || true
+          cp "$out/forecast-s52-168h-tide-gp-clim-latest.csv" site/forecast-1w.csv  2>/dev/null || true
+          cp "$out/forecast-s52-720h-tide-gp-clim-latest.csv" site/forecast-1m.csv  2>/dev/null || true
+
+          # a horizon that failed: reuse the file published last time, else leave it out (the tab shows an error)
+          for f in forecast-24h forecast-3d forecast-1w forecast-1m; do
+            if [ ! -s "site/$f.csv" ]; then
+              if curl -fsS --max-time 30 -o "site/$f.csv" "${PUBLIC_URL}$f.csv" && head -c 2000 "site/$f.csv" | grep -q time_utc; then
+                echo "::warning::$f: new run missing, kept the previously published file"
+              else
+                rm -f "site/$f.csv"
+                echo "::warning::$f: missing and no previous file; tab will show an error"
+              fi
+            fi
+          done
+
+          python elnino/site/render_noscript.py site || echo "::warning::noscript table skipped"
+          ls -l site
 
           # append one row per forecast step to history
           hist=pub/history/forecast-s52-12h.csv

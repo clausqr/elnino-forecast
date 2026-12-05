@@ -118,6 +118,20 @@ jobs:
           cp "$out/forecast-s52-168h-tide-gp-clim-latest.csv" site/forecast-1w.csv  2>/dev/null || true
           cp "$out/forecast-s52-720h-tide-gp-clim-latest.csv" site/forecast-1m.csv  2>/dev/null || true
 
+          # observed history (shared, from the 12 h run) and the smooth tide curve of each horizon; all optional
+          cp "$out/observed-s52-12h-latest.csv" site/observed.csv 2>/dev/null || true
+          cp "$out/tide-s52-12h-latest.csv"  site/tide-12h.csv 2>/dev/null || true
+          cp "$out/tide-s52-24h-latest.csv"  site/tide-24h.csv 2>/dev/null || true
+          cp "$out/tide-s52-72h-latest.csv"  site/tide-3d.csv  2>/dev/null || true
+          cp "$out/tide-s52-168h-latest.csv" site/tide-1w.csv  2>/dev/null || true
+          cp "$out/tide-s52-720h-latest.csv" site/tide-1m.csv  2>/dev/null || true
+          for f in observed tide-12h tide-24h tide-3d tide-1w tide-1m; do
+            if [ ! -s "site/$f.csv" ]; then
+              rm -f "site/$f.csv"
+              curl -fsS --max-time 30 -o "site/$f.csv" "${PUBLIC_URL}$f.csv" 2>/dev/null || rm -f "site/$f.csv"
+            fi
+          done
+
           # a horizon that failed: reuse the file published last time, else leave it out (the tab shows an error)
           for f in forecast-24h forecast-3d forecast-1w forecast-1m; do
             if [ ! -s "site/$f.csv" ]; then

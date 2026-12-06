@@ -125,7 +125,13 @@ jobs:
           cp "$out/tide-s52-72h-latest.csv"  site/tide-3d.csv  2>/dev/null || true
           cp "$out/tide-s52-168h-latest.csv" site/tide-1w.csv  2>/dev/null || true
           cp "$out/tide-s52-720h-latest.csv" site/tide-1m.csv  2>/dev/null || true
-          for f in observed tide-12h tide-24h tide-3d tide-1w tide-1m; do
+          # exceedance probabilities per horizon; optional (the page hides the control for a missing file)
+          cp "$out/exceed-s52-12h-latest.csv"  site/exceed-12h.csv 2>/dev/null || true
+          cp "$out/exceed-s52-24h-latest.csv"  site/exceed-24h.csv 2>/dev/null || true
+          cp "$out/exceed-s52-72h-latest.csv"  site/exceed-3d.csv  2>/dev/null || true
+          cp "$out/exceed-s52-168h-latest.csv" site/exceed-1w.csv  2>/dev/null || true
+          cp "$out/exceed-s52-720h-latest.csv" site/exceed-1m.csv  2>/dev/null || true
+          for f in observed tide-12h tide-24h tide-3d tide-1w tide-1m exceed-12h exceed-24h exceed-3d exceed-1w exceed-1m; do
             if [ ! -s "site/$f.csv" ]; then
               rm -f "site/$f.csv"
               curl -fsS --max-time 30 -o "site/$f.csv" "${PUBLIC_URL}$f.csv" 2>/dev/null || rm -f "site/$f.csv"

@@ -12,8 +12,8 @@ on:
         type: string
 
 env:
-  # Model version used for every checkout/install of clausqr/elnino. Bump deliberately; never point at a branch.
-  ELNINO_REF: v0.1.0
+  # Model version (commit of clausqr/elnino, release 0.1.0) used for every checkout/install. Bump deliberately; never point at a branch.
+  ELNINO_REF: 51e6f5277edf9f5f49c675b3ec6e6f789db39c5e
 
 permissions:
   contents: write

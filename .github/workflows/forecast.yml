@@ -4,6 +4,16 @@ on:
   schedule:
     - cron: "7,27,47 * * * *"
   workflow_dispatch:
+    inputs:
+      elnino_ref:
+        description: "Override the pinned model ref (tag, branch or commit SHA of clausqr/elnino). Empty = use ELNINO_REF."
+        required: false
+        default: ""
+        type: string
+
+env:
+  # Model version (commit of clausqr/elnino, release 0.1.0) used for every checkout/install. Bump deliberately; never point at a branch.
+  ELNINO_REF: 51e6f5277edf9f5f49c675b3ec6e6f789db39c5e
 
 permissions:
   contents: write
@@ -17,15 +27,26 @@ concurrency:
 jobs:
   forecast:
     runs-on: ubuntu-latest
+    # Bounds a stalled run so it cannot hold the "forecast" concurrency group (and every later run) for hours.
+    timeout-minutes: 60
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
+      - name: Resolve model ref
+        id: model
+        env:
+          INPUT_REF: ${{ inputs.elnino_ref }}
+        run: |
+          ref="${INPUT_REF:-$ELNINO_REF}"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "model ref: $ref"
+
       - name: Checkout model code (read-only deploy key)
         uses: actions/checkout@v4
         with:
           repository: clausqr/elnino
-          ref: main
+          ref: ${{ steps.model.outputs.ref }}
           ssh-key: ${{ secrets.ELNINO_DEPLOY_KEY }}
           path: elnino
 
@@ -33,6 +54,15 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: pub
+
+      - name: Record model commit
+        id: modelsha
+        working-directory: elnino
+        run: |
+          sha=$(git rev-parse HEAD)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "model: ${{ steps.model.outputs.ref }} -> $sha"
+          echo "model ${{ steps.model.outputs.ref }} @ $sha" >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/setup-python@v5
         with:
@@ -90,6 +120,9 @@ jobs:
         env:
           RUN_AT: ${{ github.event.repository.updated_at }}
           PUBLIC_URL: https://clausqr.github.io/elnino-forecast/
+          MODEL_REF: ${{ steps.model.outputs.ref }}
+          MODEL_SHA: ${{ steps.modelsha.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
           out=elnino/out/tracer
@@ -171,7 +204,70 @@ jobs:
             echo "changed=false" >> "$GITHUB_OUTPUT"
           fi
           echo "cur=$cur" >> "$GITHUB_OUTPUT"
+          echo "run_at=$run_at" >> "$GITHUB_OUTPUT"
           mkdir -p site/history && cp "$hist" site/history/
+
+          # which model produced this page, and how fresh it is
+          printf 'ref=%s\nsha=%s\nrun_id=%s\ngenerated_utc=%s\n' "$MODEL_REF" "$MODEL_SHA" "$RUN_ID" "$run_at" > site/model-version.txt
+          jq -n --arg obs "$cur" --arg gen "$run_at" --arg ref "$MODEL_REF" --arg sha "$MODEL_SHA" \
+            '{last_obs_utc: $obs, generated_utc: $gen, model: {ref: $ref, sha: $sha}}' > site/status.json
+
+      # Same convention as the 12 h file (run_utc,last_obs_utc,<columns>; append-only; one block per new observation).
+      # Differences: the files are sharded by month so none grows without bound, and values are rounded
+      # (forecast: 4 decimals; exceed: 0.0000/1.0000 written as 0/1). Existing history is not touched.
+      - name: Archive 24 h, 3 d, 1 w, 1 month forecasts and all exceedance tables
+        if: steps.fresh.outputs.new == 'true' && steps.build.outputs.changed == 'true'
+        continue-on-error: true
+        env:
+          CUR: ${{ steps.build.outputs.cur }}
+          RUN_AT: ${{ steps.build.outputs.run_at }}
+        run: |
+          set -uo pipefail
+          month=${RUN_AT:0:7}
+          mkdir -p pub/history
+
+          # archive KIND TAG SRC: append SRC (a site/ CSV) to history/KIND-s52-TAG-YYYY-MM.csv
+          archive() {
+            local kind=$1 tag=$2 src=$3 f hdr obs
+            if [ ! -s "$src" ]; then echo "::warning::archive $kind $tag: $src missing; skipped"; return 0; fi
+            obs=$(sed -n 's/^# last_obs_utc: //p' "$src" | head -n1)
+            if [ "$obs" != "$CUR" ]; then
+              echo "::warning::archive $kind $tag: file is for observation '$obs', not $CUR (stale copy); skipped"; return 0
+            fi
+            hdr=$(grep -v '^#' "$src" | head -n1)
+            f=pub/history/$kind-s52-$tag-$month.csv
+            if [ "$kind" = forecast ]; then
+              case "$hdr" in time_utc,mean,std,lo90,hi90*) ;; *) echo "::warning::archive $kind $tag: unexpected header; skipped"; return 0;; esac
+              want="run_utc,last_obs_utc,time_utc,mean,std,lo90,hi90"
+            else
+              want="run_utc,last_obs_utc,$hdr"
+            fi
+            if [ -f "$f" ]; then
+              if [ "$(head -n1 "$f")" != "$want" ]; then echo "::warning::archive $kind $tag: header changed; skipped"; return 0; fi
+              if awk -F, -v o="$CUR" 'NR>1 && $2==o {f=1} END {exit !f}' "$f"; then echo "archive $kind $tag: already present"; return 0; fi
+            else
+              echo "$want" > "$f"
+            fi
+            if [ "$kind" = forecast ]; then
+              grep -v '^#' "$src" | tail -n +2 | awk -F, -v r="$RUN_AT" -v o="$CUR" \
+                '{printf "%s,%s,%s,%.4f,%.4f,%.4f,%.4f\n", r, o, $1, $2, $3, $4, $5}' >> "$f"
+            else
+              grep -v '^#' "$src" | tail -n +2 | awk -F, -v OFS=, -v r="$RUN_AT" -v o="$CUR" \
+                '{for (i = 2; i <= NF; i++) {if ($i == "0.0000") $i = "0"; else if ($i == "1.0000") $i = "1"} print r, o, $0}' >> "$f"
+            fi
+            echo "archive $kind $tag: ok"
+          }
+
+          archive forecast 24h  site/forecast-24h.csv
+          archive forecast 72h  site/forecast-3d.csv
+          archive forecast 168h site/forecast-1w.csv
+          archive forecast 720h site/forecast-1m.csv
+          archive exceed 12h  site/exceed-12h.csv
+          archive exceed 24h  site/exceed-24h.csv
+          archive exceed 72h  site/exceed-3d.csv
+          archive exceed 168h site/exceed-1w.csv
+          archive exceed 720h site/exceed-1m.csv
+          du -ch pub/history/* | tail -n1
 
       - name: Commit history
         if: steps.fresh.outputs.new == 'true' && steps.build.outputs.changed == 'true'
@@ -195,6 +291,10 @@ jobs:
         id: deploy
         if: steps.fresh.outputs.new == 'true'
         uses: actions/deploy-pages@v4
+        # No in-job retry on purpose: a second deploy-pages call would create a second deployment while the
+        # first may still be processing. A failed run instead resets the marker (last step) so the next
+        # scheduled run (every 20 min) redoes the build and deploy; the history append is idempotent per observation.
+        timeout-minutes: 15
 
       - name: Forget marker after failure so the next run retries
         if: failure()

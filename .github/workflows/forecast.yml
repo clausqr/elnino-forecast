@@ -12,8 +12,10 @@ on:
         type: string
 
 env:
-  # Model version (commit of clausqr/elnino, release 0.1.0) used for every checkout/install. Bump deliberately; never point at a branch.
-  ELNINO_REF: 51e6f5277edf9f5f49c675b3ec6e6f789db39c5e
+  # Model version (commit of clausqr/elnino, release 0.2.0) used for every checkout/install. Bump deliberately; never point at a branch.
+  ELNINO_REF: 884fdade13661e622764282f30b53000e49bbf2d
+  # Predictive-sd factor of release 0.2.0 (docs/RELEASE.md in clausqr/elnino); passed to every tracer call.
+  SD_SCALE: "1.13"
 
 permissions:
   contents: write
@@ -63,6 +65,11 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "model: ${{ steps.model.outputs.ref }} -> $sha"
           echo "model ${{ steps.model.outputs.ref }} @ $sha" >> "$GITHUB_STEP_SUMMARY"
+          # version string from the checked-out model, not hard-coded
+          version=$(sed -nE "s/^__version__ *= *['\"]([^'\"]+)['\"].*/\1/p" src/elnino/__init__.py | head -n1)
+          [ -n "$version" ] || version=unknown
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "model version: $version" >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/setup-python@v5
         with:
@@ -90,7 +97,7 @@ jobs:
 
       - name: Forecast (only if a newer observation arrived)
         working-directory: elnino
-        run: python -W ignore scripts/tracer.py --horizon-hours 12 --skip-eval --on-new-data
+        run: python -W ignore scripts/tracer.py --horizon-hours 12 --skip-eval --on-new-data --sd-scale "$SD_SCALE"
 
       - name: Check for new forecast
         id: fresh
@@ -107,7 +114,7 @@ jobs:
         working-directory: elnino
         run: |
           for h in 24 72 168 720; do
-            if timeout 300 python -W ignore scripts/tracer.py --horizon-hours "$h" --skip-eval; then
+            if timeout 300 python -W ignore scripts/tracer.py --horizon-hours "$h" --skip-eval --sd-scale "$SD_SCALE"; then
               echo "horizon ${h} h: ok"
             else
               echo "::warning::horizon ${h} h failed; keeping the previously published file if there is one"
@@ -122,6 +129,7 @@ jobs:
           PUBLIC_URL: https://clausqr.github.io/elnino-forecast/
           MODEL_REF: ${{ steps.model.outputs.ref }}
           MODEL_SHA: ${{ steps.modelsha.outputs.sha }}
+          MODEL_VERSION: ${{ steps.modelsha.outputs.version }}
           RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
@@ -208,9 +216,11 @@ jobs:
           mkdir -p site/history && cp "$hist" site/history/
 
           # which model produced this page, and how fresh it is
-          printf 'ref=%s\nsha=%s\nrun_id=%s\ngenerated_utc=%s\n' "$MODEL_REF" "$MODEL_SHA" "$RUN_ID" "$run_at" > site/model-version.txt
+          printf 'ref=%s\nsha=%s\nversion=%s\nsd_scale=%s\nrun_id=%s\ngenerated_utc=%s\n' \
+            "$MODEL_REF" "$MODEL_SHA" "$MODEL_VERSION" "$SD_SCALE" "$RUN_ID" "$run_at" > site/model-version.txt
           jq -n --arg obs "$cur" --arg gen "$run_at" --arg ref "$MODEL_REF" --arg sha "$MODEL_SHA" \
-            '{last_obs_utc: $obs, generated_utc: $gen, model: {ref: $ref, sha: $sha}}' > site/status.json
+            --arg ver "$MODEL_VERSION" --arg sd "$SD_SCALE" \
+            '{last_obs_utc: $obs, generated_utc: $gen, model: {ref: $ref, sha: $sha, version: $ver, sd_scale: ($sd | tonumber)}}' > site/status.json
 
       # Same convention as the 12 h file (run_utc,last_obs_utc,<columns>; append-only; one block per new observation).
       # Differences: the files are sharded by month so none grows without bound, and values are rounded
@@ -269,8 +279,33 @@ jobs:
           archive exceed 720h site/exceed-1m.csv
           du -ch pub/history/* | tail -n1
 
+      # One row per change of (elnino_ref, flags); see docs/RELEASE.md in clausqr/elnino. A forecast belongs to the
+      # last row whose from_run_utc is not later than its own run time. Appends only if the last row differs.
+      - name: Model-version log
+        id: versions
+        if: steps.fresh.outputs.new == 'true'
+        env:
+          MODEL_REF: ${{ steps.model.outputs.ref }}
+          MODEL_VERSION: ${{ steps.modelsha.outputs.version }}
+          RUN_AT: ${{ steps.build.outputs.run_at }}
+        run: |
+          set -euo pipefail
+          f=pub/history/model-versions.csv
+          flags="--sd-scale $SD_SCALE"
+          mkdir -p pub/history
+          [ -f "$f" ] || echo "from_run_utc,elnino_ref,version,flags" > "$f"
+          last=$(tail -n1 "$f")
+          if [ "$(printf '%s' "$last" | cut -d, -f2)" = "$MODEL_REF" ] && [ "$(printf '%s' "$last" | cut -d, -f4)" = "$flags" ]; then
+            echo "model-versions: unchanged ($MODEL_REF, '$flags')"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "${RUN_AT},${MODEL_REF},${MODEL_VERSION},${flags}" >> "$f"
+            echo "model-versions: new row for $MODEL_REF '$flags'"
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Commit history
-        if: steps.fresh.outputs.new == 'true' && steps.build.outputs.changed == 'true'
+        if: steps.fresh.outputs.new == 'true' && (steps.build.outputs.changed == 'true' || steps.versions.outputs.changed == 'true')
         working-directory: pub
         run: |
           git config user.name clausqr

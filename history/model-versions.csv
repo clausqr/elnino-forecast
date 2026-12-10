@@ -1,2 +1,3 @@
 from_run_utc,elnino_ref,version,flags
 2026-12-07T17:05Z,51e6f5277edf9f5f49c675b3ec6e6f789db39c5e,0.1.0,
+2026-12-10T09:14Z,884fdade13661e622764282f30b53000e49bbf2d,0.2.0,--sd-scale 1.13

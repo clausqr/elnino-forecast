@@ -218,9 +218,17 @@ jobs:
           # which model produced this page, and how fresh it is
           printf 'ref=%s\nsha=%s\nversion=%s\nsd_scale=%s\nrun_id=%s\ngenerated_utc=%s\n' \
             "$MODEL_REF" "$MODEL_SHA" "$MODEL_VERSION" "$SD_SCALE" "$RUN_ID" "$run_at" > site/model-version.txt
+          # model tag and fallback flag of the 12 h run, read from its CSV header ("# model: <tag> ..." and
+          # "# fallback_reason: ..." exist only in covariate runs); plain tide + GP files have no header: tag tide-gp
+          tag=$(sed -n 's/^# model: *\([A-Za-z0-9_-]*\).*/\1/p' "$out/$slug-latest.csv" | head -n1)
+          [ -n "$tag" ] || tag=tide-gp
+          fb_reason=$(sed -n 's/^# fallback_reason: *//p' "$out/$slug-latest.csv" | head -n1)
+          case "$tag" in *-fallback) fallback=true; [ -n "$fb_reason" ] || fb_reason="-" ;; *) fallback=false; fb_reason="" ;; esac
           jq -n --arg obs "$cur" --arg gen "$run_at" --arg ref "$MODEL_REF" --arg sha "$MODEL_SHA" \
-            --arg ver "$MODEL_VERSION" --arg sd "$SD_SCALE" \
-            '{last_obs_utc: $obs, generated_utc: $gen, model: {ref: $ref, sha: $sha, version: $ver, sd_scale: ($sd | tonumber)}}' > site/status.json
+            --arg ver "$MODEL_VERSION" --arg sd "$SD_SCALE" --arg tag "$tag" --argjson fb "$fallback" --arg fbr "$fb_reason" \
+            '{last_obs_utc: $obs, generated_utc: $gen, model: {ref: $ref, sha: $sha, version: $ver, sd_scale: ($sd | tonumber)},
+              model_tag: $tag, fallback: $fb, fallback_reason: (if $fbr == "" then null else $fbr end)}' > site/status.json
+          echo "model tag: $tag (fallback: $fallback)"
 
       # Same convention as the 12 h file (run_utc,last_obs_utc,<columns>; append-only; one block per new observation).
       # Differences: the files are sharded by month so none grows without bound, and values are rounded

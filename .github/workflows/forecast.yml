@@ -13,7 +13,7 @@ on:
 
 env:
   # Model version (commit of clausqr/elnino, release 0.2.0) used for every checkout/install. Bump deliberately; never point at a branch.
-  ELNINO_REF: 49d5a3893fc32d29aeaddadac4aa6bf134b27970
+  ELNINO_REF: 2819981468aa812a5823d560e9c759d16f087b91
   # Predictive-sd factor of release 0.2.0 (docs/RELEASE.md in clausqr/elnino); passed to every tracer call.
   SD_SCALE: "1.13"
 
